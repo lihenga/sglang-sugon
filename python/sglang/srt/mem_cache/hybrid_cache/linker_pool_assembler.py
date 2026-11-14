@@ -127,6 +127,28 @@ class DevicePoolEntry:
     def prepare_locations(self, indices: torch.Tensor) -> list[int]:
         return self._rows(indices)
 
+    def get_prepared_page_range_meta(self, locations: list[int]):
+        """All stored buffers, in the same order as get_page_buffer_meta."""
+        ptrs, sizes, offsets = [], [], []
+        for row in locations:
+            page_ptrs, page_sizes, page_offsets = [], [], []
+            for component, component_offsets in zip(
+                self.buffer_meta, self._component_offsets
+            ):
+                for (base, stride, size), offset in zip(component, component_offsets):
+                    page_ptrs.append(base + row * stride)
+                    page_sizes.append(size)
+                    page_offsets.append(offset)
+            if self.packed:
+                ptrs.append(page_ptrs)
+                sizes.append(page_sizes)
+                offsets.append(page_offsets)
+            else:
+                ptrs.extend([[p] for p in page_ptrs])
+                sizes.extend([[s] for s in page_sizes])
+                offsets.extend([[0] for _ in page_offsets])
+        return ptrs, sizes, offsets
+
     def get_prepared_layer_range_meta(self, locations: list[int], layer: int):
         mapped = self.layer_mapping.get(layer)
         if mapped is None:
@@ -529,6 +551,37 @@ def _mamba_device_pool_entry(
         page_size=1,
         rows_are_pages=True,
     )
+
+
+def _build_plain_device_pool_group(kvcache: Any, params: Any, page_size: int):
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MLATokenToKVPool
+
+    if (
+        type(kvcache) not in (MHATokenToKVPool, MLATokenToKVPool)
+        or kvcache.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or get_parallel().attn_dcp_size > 1
+        or params.attn_cp_size > 1
+        or params.mtp_draft_device_pools
+    ):
+        raise ValueError(
+            "Plain direct linking requires an unscaled MHA/MLA pool without CP or packed draft pools."
+        )
+    mapping = {layer: layer for layer in range(kvcache.layer_num)}
+    mla = type(kvcache) is MLATokenToKVPool
+    entry = (
+        DevicePoolEntry(
+            name=PoolName.KV,
+            indices_from_pool=PoolName.KV,
+            device_pool=kvcache,
+            components=[kvcache.kv_buffer],
+            layer_mapping=mapping,
+            page_size=page_size,
+            rows_are_pages=False,
+        )
+        if mla
+        else _mha_device_pool_entry(PoolName.KV, kvcache, mapping, page_size)
+    )
+    return DevicePoolGroup([entry], kvcache.layer_num, page_size, rank_replicated=mla)
 
 
 def _build_mamba_swa_device_pool_group(
