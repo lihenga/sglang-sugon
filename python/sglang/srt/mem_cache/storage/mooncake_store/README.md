@@ -502,6 +502,34 @@ In such cases, you should manually configure an appropriate L2 cache size based 
 
 Additional troubleshooting information can be found [here](https://kvcache-ai.github.io/Mooncake/troubleshooting/troubleshooting.html).
 
+## DFS health probing
+
+For `distributed_storage_backend`, DFS read/write probing is enabled when
+Mooncake provides `probe_dfs_read()`, `probe_dfs_write()` and
+`set_dfs_access_policy()`, unless its capabilities explicitly disable DFS health.
+Older packages without these APIs retain their existing behavior with a warning.
+
+DFS access starts disabled until successful probes establish health. Policies
+are coordinated across TP/CP/PP ranks. Write failures disable both reads and
+writes; read failures disable reads. Data-I/O timeouts (`-1606` write, `-1607`
+read) require fresh successful probes before recovery; admission backpressure
+(`-1608`) does not disable DFS.
+
+| CLI option | Default |
+| --- | --- |
+| `--mooncake-dfs-health-probe-interval-s` | 5 seconds |
+| `--mooncake-dfs-health-failure-threshold` | 2 failures |
+| `--mooncake-dfs-health-success-threshold` | 2 successes |
+| `--mooncake-dfs-health-probe-timeout-s` | 25 seconds |
+
+Values must be positive integers. Environment fallbacks use the same names with
+the `SGLANG_` prefix, uppercase letters and underscores. Explicit health config
+takes precedence over CLI values, then environment variables, then defaults.
+Probe timeout bounds the Python wait, not native I/O. A stuck probe keeps that
+capability disabled; shutdown refuses detach/reattach until native work drains.
+With DFS-only replicas, requests can compute while DFS is disabled, but there is
+no MEMORY storage fallback; startup skips the storage data warmup in this case.
+
 ## Test Mooncake Store
 
 This test is intended for developers to quickly verify that the MooncakeStore class interfaces are functioning correctly.
