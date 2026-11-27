@@ -483,6 +483,28 @@ python -m sglang_router.launch_router \
     --port 8000
 ```
 
+## Direct-linker waiting-queue prefetch metrics
+
+Enable `--enable-metrics` and `--mooncake-enable-waiting-queue-dfs-prefetch`
+with a Mooncake package supporting `get_client_metrics()`. Client snapshots
+reach the existing `/metrics` endpoint approximately every five seconds;
+`sglang:mooncake_client_up` indicates freshness.
+
+| Metric | Meaning |
+| --- | --- |
+| `mooncake_direct_prefetch_waiting_requests` | Requests retaining sessions, including those claimed by the load worker. |
+| `mooncake_direct_prefetch_ready_requests` | Successfully prepared requests not yet claimed. |
+| `mooncake_direct_prefetch_events_total{event}` | Admission, reuse, claim, release and native API outcomes; select explicit events rather than summing all events. |
+| `mooncake_direct_prefetch_duration_seconds{result}` | Admission to preparation completion or cancellation; includes executor queueing. |
+| `mooncake_direct_prefetch_ready_lead_seconds` | Successful preparation to first load-worker claim; excludes requests not ready at claim. |
+
+Duration results are `prefetched`, `no_prefetch_needed`, `session_only`, `failed`
+and `cancelled`. Claim occurs before device copies and does not prove successful
+GPU restore. Compare lead time with the `claimed_without_ready_prefetch` event
+to include unready claims. Counts are per reporting client/rank, not deduplicated
+model requests. API success and readiness do not establish consumed DFS/H2D
+bytes; use native I/O counters for that distinction.
+
 ## Troubleshooting
 
 **RDMA Registration Failure:**
