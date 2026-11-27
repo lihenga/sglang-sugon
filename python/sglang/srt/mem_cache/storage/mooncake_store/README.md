@@ -57,6 +57,25 @@ demand loading; a failed reopen fails the load. Read timeout (`-1607`) feeds DFS
 health; admission backpressure (`-1608`) does not. This option does not enable
 forward ingress.
 
+### Request ingress during forward (direct linker)
+
+`SGLANG_MOONCAKE_FORWARD_INGRESS` defaults to `1`. With the Mooncake direct
+linker and `--mooncake-enable-waiting-queue-dfs-prefetch`, eligible ordinary
+generation requests can enter the queue and prefetch while forward runs.
+Forward-time reception requires FCFS, PP=1, normal serving or PD prefill, native
+session prefetch, and CUDA or CPU. It supports overlap scheduling and DSPARK;
+other speculative algorithms, PD multiplexing, KV canary, multimodal receivers,
+colocated input blocking and scripted scheduler hooks disable reception.
+All ranks agree on eligibility at startup. Control and unsupported request types
+are processed after forward completes; device allocation and admission retain
+their normal scheduling boundary.
+
+Set `SGLANG_MOONCAKE_FORWARD_INGRESS=0` on every rank before startup to disable
+both forward-time reception and the new queue-entry prefix lookup/prefetch.
+Forward then runs on the scheduler thread without the ingress executor or its
+extra process groups. Existing scheduling-time session prefetch remains
+controlled by its original CLI option.
+
 ## Install Mooncake
 
 **Method 1: with pip**
