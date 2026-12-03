@@ -1331,6 +1331,7 @@ def test_close_quiesces_backend_before_releasing_pending_loads():
 def test_check_hicache_events_commits_common_rank_results():
     committed = []
     cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    cache.pp_size = 1
     cache.linker = SimpleNamespace(
         num_completed_offloads=lambda: 3,
         take_completed_offloads=lambda count: [True] * count,
@@ -1342,6 +1343,9 @@ def test_check_hicache_events_commits_common_rank_results():
     def reduce_to_common_state(value, op):
         nonlocal reduce_calls
         assert op == torch.distributed.ReduceOp.MIN
+        if value.tolist() == [0, 0]:
+            # This fixture's backend has no optional DFS health capability.
+            return
         reduce_calls += 1
         if reduce_calls == 1:
             value.copy_(torch.tensor([1]))

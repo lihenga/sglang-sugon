@@ -3660,7 +3660,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
         return failed
 
-    def _sync_dfs_health_policy(self) -> None:
+    def _sync_dfs_health_policy(
+        self, control: Optional[torch.Tensor] = None
+    ) -> Optional[torch.Tensor]:
         """Apply one conservative DFS policy across attention and PP ranks."""
         from sglang.srt.mem_cache.storage.mooncake_store.dfs_policy import (
             DfsHealthPolicySync,
@@ -3671,7 +3673,7 @@ class UnifiedRadixCache(BasePrefixCache):
             owner = self.cache_controller.storage_backend
         if not hasattr(self, "_dfs_policy_sync"):
             self._dfs_policy_sync = DfsHealthPolicySync(self._reduce_dfs_health_policy)
-        self._dfs_policy_sync.poll(owner)
+        return self._dfs_policy_sync.poll(owner, control=control)
 
     def _reduce_dfs_health_policy(self, policy: torch.Tensor) -> None:
         self._all_reduce_attn_groups(policy, torch.distributed.ReduceOp.MIN)
@@ -3682,14 +3684,21 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""
-        self._sync_dfs_health_policy()
         if self.linker is not None:
             finish_counts = torch.tensor(
                 [self.linker.num_completed_offloads()],
                 dtype=torch.int,
                 device="cpu",
             )
-            self._all_reduce_attn_groups(finish_counts, torch.distributed.ReduceOp.MIN)
+            if self.pp_size == 1:
+                # PP1 counts and health share the same attention-rank MIN.
+                finish_counts = self._sync_dfs_health_policy(finish_counts)
+            else:
+                # Health spans PP stages, but completion counts must stay local.
+                self._sync_dfs_health_policy()
+                self._all_reduce_attn_groups(
+                    finish_counts, torch.distributed.ReduceOp.MIN
+                )
             offload_count = int(finish_counts.item())
             local_successes = self.linker.take_completed_offloads(offload_count)
             if local_successes:
@@ -3700,6 +3709,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             return
 
+        self._sync_dfs_health_policy()
         # Reap the previous round's PP-sync sends before issuing new ones.
         self._drain_async_work()
         # Backups queued outside process_batch_result: the chunked-prefill stash

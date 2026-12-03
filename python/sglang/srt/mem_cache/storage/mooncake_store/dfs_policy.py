@@ -9,7 +9,8 @@ class DfsHealthPolicySync:
         self._owner = None
         self._enabled = None
 
-    def poll(self, owner) -> None:
+    def poll(self, owner, control: torch.Tensor | None = None) -> torch.Tensor | None:
+        """Optionally reduce control counts over the same rank groups as policy."""
         if owner is not self._owner:
             self._owner = owner
             self._enabled = None
@@ -26,10 +27,15 @@ class DfsHealthPolicySync:
                 )
             self._enabled = bool(agreement[0])
         if not self._enabled:
-            return
+            if control is not None:
+                self._reduce(control)
+            return control
         if local is None:
             raise RuntimeError("Mooncake DFS health manager disappeared")
         effective = torch.tensor(local, dtype=torch.int)
+        if control is not None:
+            effective = torch.cat((control, effective))
         self._reduce(effective)
-        read, write = map(bool, effective.tolist())
+        read, write = map(bool, effective[-2:].tolist())
         apply_policy(read and write, write)
+        return effective[:-2] if control is not None else None
