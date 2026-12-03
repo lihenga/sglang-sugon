@@ -2,6 +2,23 @@
 
 This document describes how to use Mooncake as the L3 KV cache for SGLang.
 
+### Queued DFS prefetch batching on B300
+
+With waiting-queue DFS prefetch enabled, set
+`SGLANG_MOONCAKE_ENABLE_PREFETCH_BATCHING=1` to combine queued requests using
+Mooncake's `batch_get_session_prefetch_batch` API. The default is off; an older
+wheel without this API keeps the original worker path. The configured prefetch
+worker count still bounds concurrent preparation and I/O. Each worker consumes
+a bounded queue snapshot without waiting for additional requests.
+
+Session ownership remains shared across waiting and loading users. Requests
+cancelled during a later request's preparation are checked again before native
+dispatch. An in-flight batch retains its sessions until native I/O completes;
+per-request admission failures and malformed/failed speculative reads leave the
+normal load path available. Long preparation can still exhaust a session's
+lease before prefetch dispatch, so session TTL and queue latency must be checked
+when validating a deployment. This option does not enable forward ingress.
+
 Related documentation:
 * [Quick Start: SGLang HiCache with Mooncake Backend](https://kvcache-ai.github.io/Mooncake/getting_started/examples/sglang-integration/hicache-quick-start.html)
 * [Complete Guide: SGLang HiCache with Mooncake Backend](https://kvcache-ai.github.io/Mooncake/getting_started/examples/sglang-integration/hicache-integration-v1.html)
