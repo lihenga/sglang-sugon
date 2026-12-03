@@ -8,6 +8,7 @@ import torch
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
+    PoolHitPolicy,
     PoolName,
     PoolTransfer,
 )
@@ -286,6 +287,69 @@ def _make_store(
 
 
 class TestMooncakeGroupSemantics(CustomTestCase):
+    def test_existence_queries_are_bounded_and_preserve_order(self):
+        store, native = _make_store()
+        keys = [f"key{i}" for i in range(9001)]
+        native.existing_keys.update(keys[::2])
+        self.assertEqual(
+            store._batch_exist(keys), [int(i % 2 == 0) for i in range(9001)]
+        )
+        self.assertEqual([len(c) for c in native.batch_exist_calls], [4096, 4096, 809])
+        self.assertEqual([k for c in native.batch_exist_calls for k in c], keys)
+        native.batch_exist_calls.clear()
+        self.assertEqual(store._batch_exist([]), [])
+        self.assertEqual(native.batch_exist_calls, [])
+
+    def test_existence_response_count_mismatch_is_rejected(self):
+        store, native = _make_store()
+        with patch.object(native, "batch_is_exist", return_value=[1]):
+            with self.assertRaisesRegex(RuntimeError, "result size mismatch"):
+                store._batch_exist(["first", "second"])
+
+    def test_large_cold_prefix_stops_after_first_page(self):
+        store, native = _make_store()
+        store.register_mem_pool_host(FakeHostKVCache(objects_per_page=2))
+        store.mem_pool_host.kv_buffer = None
+        store.register_mem_host_pool_v2(FakeIndexerPool(), PoolName.INDEXER)
+        keys = [f"page{i}" for i in range(5000)]
+        result = store.batch_exists_v2(
+            keys, [PoolTransfer(name=PoolName.INDEXER, keys=keys, host_indices=None)]
+        )
+        self.assertEqual(result.kv_hit_pages, 0)
+        self.assertEqual(len(native.batch_exist_calls), 1)
+        self.assertEqual(len(native.batch_exist_calls[0]), 1)
+
+    def test_large_trailing_window_is_queried_after_a_cold_prefix(self):
+        store, native = _make_store()
+        store.register_mem_pool_host(FakeHostKVCache(objects_per_page=2))
+        store.mem_pool_host.kv_buffer = None
+        store.register_mem_host_pool_v2(FakeIndexerPool(), PoolName.INDEXER)
+        keys = [f"page{i}" for i in range(5000)]
+        transfer = PoolTransfer(
+            name=PoolName.INDEXER,
+            keys=keys[-2:],
+            host_indices=None,
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        )
+        component_keys, _ = store._get_hybrid_page_component_keys(keys, transfer)
+        native.existing_keys.update(store._tag_keys(component_keys[-2:]))
+        result = store.batch_exists_v2(keys, [transfer])
+        self.assertEqual(result.kv_hit_pages, 5000)
+        self.assertEqual([len(c) for c in native.batch_exist_calls], [4096, 904])
+
+    def test_component_prefix_requires_every_object_and_stops_later_batches(self):
+        store, native = _make_store()
+        keys = [f"page{i // 2}_part{i % 2}" for i in range(12000)]
+        native.existing_keys.update(keys)
+        native.existing_keys.remove("page1_part1")
+        pages = store._prefix_component_exists(keys, 2, 6000)
+        self.assertTrue(pages[0])
+        self.assertFalse(pages[1])
+        self.assertFalse(any(pages[2049:]))
+        self.assertEqual([len(c) for c in native.batch_exist_calls], [2, 4096])
+        with self.assertRaisesRegex(ValueError, "cover all pages"):
+            store._prefix_component_exists(["short"], 2, 1)
+
     def test_dcp_shard_keys_and_replicas(self):
         base = replace(
             _make_config(is_mla_model=True, tp_size=4),
