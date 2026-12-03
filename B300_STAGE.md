@@ -6,6 +6,26 @@ It keeps the page restore, ReadPlan, session prefetch and client metrics changes
 The DCU-only Quark optional-import patch has been removed; quantization imports
 match the upstream baseline.
 
+## 2026-12-03 coordinated Mooncake integration
+
+Integrated against Mooncake `v0.3.14_dev_l4_b300`, rebased onto the
+`v0.3.14_dev_l4_1209` source at `5fc03f9b`:
+
+| Order | Feature | Source |
+| --- | --- | --- |
+| 1 | Existence queries capped at 4096 keys, response-count validation, and large ALL_PAGES prefix early exit; small cross-pool and TRAILING_PAGES queries preserved | Spark `1821a4e6ab`, query routing from `0a9eeb661f` |
+| 2 | DFS read/write probing, startup/recovery policy and TP/CP/PP coordination | B300 PR #1: `6f563e1e80`, `54775f41c5`, `a29ae9bcd9` |
+| 3 | Waiting-queue lifecycle, readiness/claim metrics and process-local histogram snapshots | B300 PR #2: `c93ce1de3b`, `43bf637ba8` |
+| 4 | Optional queued cross-request batch prefetch adapted to SessionPrefetch, retaining configured workers, shared sessions and cancellation/in-flight boundaries | Spark `78dbee1963`, `5497d7c8e9`, `a155cacc30` |
+| 5 | Forward-time intake, dedicated collective groups, DSPARK overlap and complete OFF-switch migration rollback | B300 PR #3: `e6488c0fae`, `ed4ff1dae1`, `69fae02c93` |
+
+Integration review also fixed retired prefetch sessions (`-70705`): reopen only
+the retired keys before demand loading, and fail the load if reopening fails.
+Both speculative prefetch paths report `-1607` read timeouts to DFS health;
+`-1608` remains admission backpressure. Existing native ReadPlan, CUDA H2D and
+Kimi/DCP pool layouts are retained; Spark's grouped objects and filesystem-specific
+mount checker are not part of this integration.
+
 ## Direct Mooncake options
 
 ```bash
@@ -16,7 +36,7 @@ match the upstream baseline.
 --mooncake-waiting-queue-dfs-prefetch-max-requests 12
 ```
 
-All new behaviors are opt-in. Page-wise loading restores every physical buffer
+Page-wise loading and waiting-queue prefetch are opt-in. Page-wise loading restores every physical buffer
 of each page before publishing readiness. The normal layer-wise path remains
 available. Waiting-queue prefetch starts only after the existing cross-rank
 restorable-prefix intersection; admission failures use the normal load path.
@@ -33,6 +53,15 @@ submitted batch remains owned until its final key is released. SGLang limits
 workers and waiting requests; Mooncake's native arena controls prefetch capacity
 through `MC_STORE_DFS_PREFETCH_ARENA_SIZE_BYTES`. Native prefetch failures retain
 normal read fallback; no Python byte budget is applied.
+
+`SGLANG_MOONCAKE_ENABLE_PREFETCH_BATCHING=1` enables queue batching when the native
+API is available; default is off, and an older wheel keeps the original workers.
+Forward ingress defaults on when waiting-queue prefetch and its supported runtime
+conditions are enabled. Set `SGLANG_MOONCAKE_FORWARD_INGRESS=0` on every rank to
+retain the original scheduler intake path while keeping ordinary queue prefetch.
+DFS health policy is enabled for the distributed backend when the wheel declares
+or provides the complete health API. See the Mooncake storage README for defaults,
+fallbacks and the distinction between API/claim metrics and actual H2D consumption.
 
 ## Store configuration
 
