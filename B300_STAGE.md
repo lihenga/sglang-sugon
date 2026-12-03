@@ -26,6 +26,16 @@ Both speculative prefetch paths report `-1607` read timeouts to DFS health;
 Kimi/DCP pool layouts are retained; Spark's grouped objects and filesystem-specific
 mount checker are not part of this integration.
 
+Follow-up review compared Spark `f69976d584`'s complete forward ingress path,
+including its separate background-prefetch condition. Spark and the original
+B300 PR both slept for 10 ms on empty receive. Forward completion and grammar
+callbacks now wake the B300 scheduler through its callback queue; completed ranks
+still join the same receive collectives without entering a timed idle wait.
+For PP1 direct linking, DFS health flags share the existing offload-count MIN
+reduction. Policy still converges every step. PP>1 and the ordinary HiCache path
+retain separate policy synchronization so PP-local completion counts cannot be
+reduced across stages.
+
 ## Direct Mooncake options
 
 ```bash
@@ -88,9 +98,11 @@ make persisted KV portable across those configurations.
 
 Plain unscaled MHA/MLA device pools now support direct linking. This path rejects
 CP/DCP, scaled KV and packed draft pools; existing hybrid strategies retain their
-own checks. K3's FULL+MAMBA strategy still requires plain MLA without DCP or
-packed draft KV. Do not confuse ordinary HiCache's DCP support with these
-direct-linker limits. Unified virtual memory remains excluded upstream.
+own checks. The FULL+MAMBA strategy supports plain MLA or DSA with DCP-aware page
+mapping; packed draft KV remains excluded. Ordinary Kimi K3 combines MLA with
+KDA/Mamba state: it does not meet a FULL-only dense-prefix reduction condition
+and does not execute the DSA chunk-logits path. Those Spark optimizations are
+not enabled by this integration. Unified virtual memory remains excluded upstream.
 
 The current B300 container uses the Kimi-K3 MXFP4 checkpoint at
 `/jsyw/models/Kimi-K3`, CUDA 13 and ordinary mlx5 RDMA devices. Build Mooncake
