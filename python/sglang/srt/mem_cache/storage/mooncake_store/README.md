@@ -43,6 +43,20 @@ ranks 0 and 1 write two shards per page; ranks 2 and 3 read those same objects.
 Use matching model settings. KV format and host layout are not yet in the keys;
 use different `extra_backend_tag` values when these differ.
 
+### Queued DFS prefetch batching
+
+With `--mooncake-enable-waiting-queue-dfs-prefetch`, set
+`SGLANG_MOONCAKE_ENABLE_PREFETCH_BATCHING=1` to combine queued requests through
+Mooncake's `batch_get_session_prefetch_batch` API. Batching defaults off; older
+packages without this API retain the original worker path. The configured
+prefetch worker count still bounds concurrency.
+
+Shared sessions remain owned through in-flight I/O and loading. Speculative
+read failures retain the normal load path. Retired sessions are reopened before
+demand loading; a failed reopen fails the load. Read timeout (`-1607`) feeds DFS
+health; admission backpressure (`-1608`) does not. This option does not enable
+forward ingress.
+
 ## Install Mooncake
 
 **Method 1: with pip**

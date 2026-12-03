@@ -7,12 +7,15 @@ import math
 import os
 import threading
 import time
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from collections import Counter, deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
+
+DFS_BATCH_GET_TIMEOUT = -1607
+SESSION_PREFETCH_LEASE_EXPIRED = -70705
 
 
 def session_refresh_age_from_env(*, group_semantics=False):
@@ -47,6 +50,7 @@ class _Batch:
     loading: Counter = field(default_factory=Counter)
     results: dict[str, str] = field(default_factory=dict)
     completed_at: float = 0.0
+    started: bool = False
 
 
 @dataclass
@@ -121,6 +125,8 @@ class SessionPrefetch:
         max_requests=12,
         refresh_age_s=0.0,
         enable_metrics=False,
+        enable_batching=False,
+        report_operation_timeout=None,
     ):
         if workers < 1 or max_requests < 1:
             raise ValueError("Mooncake prefetch limits must be positive.")
@@ -145,6 +151,14 @@ class SessionPrefetch:
         self.requests = {}
         self.closed = False
         self.stats = Counter()
+        self.report_operation_timeout = report_operation_timeout
+        batch_api = getattr(store, "batch_get_session_prefetch_batch", None)
+        self.prefetch_batch = (
+            batch_api if enable_batching and callable(batch_api) else None
+        )
+        self.pending = deque()
+        self.worker_limit = workers
+        self.active_workers = 0
         self.metric_registry = None
         if enable_metrics:
             from prometheus_client import CollectorRegistry
@@ -174,7 +188,7 @@ class SessionPrefetch:
             if self.metric_registry is not None:
                 batch.completed_at = time.monotonic()
 
-    def _prepare_sessions(self, batch, prefetch):
+    def _prepare_sessions(self, batch, prefetch, deferred_keys=None):
         trace_start = time.perf_counter() if self.trace_enabled else None
         keys = list(batch.keys)
         start_with_sources = getattr(
@@ -182,6 +196,7 @@ class SessionPrefetch:
         )
         # Include the query RPC and prefetch time in the lease's age.
         lease_base = time.monotonic()
+        batch.started = True
         if callable(start_with_sources):
             results, sources = start_with_sources(keys)
             results, sources = list(results), list(sources)
@@ -194,6 +209,7 @@ class SessionPrefetch:
             sources = ["unknown"] * len(keys)
         if len(results) != len(keys):
             raise RuntimeError("Mooncake session start returned an invalid count.")
+        session_results = dict(zip(keys, results))
         if self.refresh_age_s:
             with self.lock:
                 batch.lease_bases.update(
@@ -227,32 +243,151 @@ class SessionPrefetch:
                 for key, result, source in zip(keys, results, sources)
             }
         if prefetch and good:
-            try:
-                copied = list(self.store.batch_get_session_prefetch(good))
-                if self.metric_registry is not None and len(copied) == len(good):
-                    batch.results.update(
-                        (key, "prefetched" if result == 0 else "failed")
-                        for key, result in zip(good, copied)
+            if deferred_keys is not None:
+                deferred_keys.extend(good)
+            else:
+                try:
+                    session_results.update(
+                        self._record_prefetch(
+                            batch, good, self.store.batch_get_session_prefetch(good)
+                        )
                     )
-                with self.lock:
-                    self.stats["prefetched_keys"] += sum(x == 0 for x in copied)
-                    self.stats["prefetch_failed_keys"] += len(good) - sum(
-                        x == 0 for x in copied
+                except Exception:
+                    with self.lock:
+                        self.stats["prefetch_errors"] += 1
+                    # A speculative read failure must not prevent normal recovery.
+                    logger.warning(
+                        "Mooncake host prefetch failed; using normal reads",
+                        exc_info=True,
                     )
-            except Exception:
-                with self.lock:
-                    self.stats["prefetch_errors"] += 1
-                # A speculative read failure must not prevent normal recovery.
-                logger.warning(
-                    "Mooncake host prefetch failed; using normal reads", exc_info=True
-                )
-        if trace_start is not None and prefetch and good:
+        if trace_start is not None and prefetch and good and deferred_keys is None:
             logger.info(
                 "Mooncake linker trace: stage=host_prefetch keys=%d ms=%.3f",
                 len(good),
                 (time.perf_counter() - trace_start) * 1000,
             )
-        return dict(zip(keys, results))
+        return session_results
+
+    def _record_prefetch(self, batch, keys, results):
+        results = list(results)
+        if len(results) != len(keys):
+            raise RuntimeError("Mooncake prefetch returned an invalid result count.")
+        if (
+            DFS_BATCH_GET_TIMEOUT in results
+            and self.report_operation_timeout is not None
+        ):
+            try:
+                self.report_operation_timeout("read", DFS_BATCH_GET_TIMEOUT)
+            except Exception:
+                logger.warning(
+                    "Mooncake prefetch timeout reporting failed", exc_info=True
+                )
+        with self.lock:
+            if self.metric_registry is not None:
+                batch.results.update(
+                    (key, "prefetched" if result == 0 else "failed")
+                    for key, result in zip(keys, results)
+                )
+            success = sum(result == 0 for result in results)
+            self.stats["prefetched_keys"] += success
+            self.stats["prefetch_failed_keys"] += len(keys) - success
+        retired = [
+            key
+            for key, result in zip(keys, results)
+            if result == SESSION_PREFETCH_LEASE_EXPIRED
+        ]
+        if not retired:
+            return {}
+        # Native prefetch erased these sessions. No owner can read them until
+        # this batch's future completes; restore only the retired keys.
+        with self.lock:
+            for key in retired:
+                batch.lease_bases.pop(key, None)
+        try:
+            restarted = list(self.store.batch_get_session_start(retired))
+            if len(restarted) != len(retired):
+                raise RuntimeError(
+                    "Mooncake session restart returned an invalid count."
+                )
+        except Exception:
+            logger.warning(
+                "Mooncake expired prefetch session restart failed", exc_info=True
+            )
+            return dict.fromkeys(retired, SESSION_PREFETCH_LEASE_EXPIRED)
+        return dict(zip(retired, restarted))
+
+    def _complete_batch(self, batch, results=None, error=None):
+        with self.lock:
+            if self.metric_registry is not None:
+                if error is not None:
+                    batch.results = dict.fromkeys(batch.keys, "failed")
+                batch.completed_at = time.monotonic()
+            if error is None:
+                batch.future.set_result(results)
+            else:
+                batch.future.set_exception(error)
+
+    def _drain_batches(self):
+        while True:
+            with self.lock:
+                if not self.pending:
+                    self.active_workers -= 1
+                    return
+                # A bounded snapshot never waits to fill a larger batch.
+                tasks = [
+                    self.pending.popleft()
+                    for _ in range(min(len(self.pending), self.max_requests))
+                ]
+            reading = []
+            for batch, prefetch in tasks:
+                with self.lock:
+                    if not any(batch.refs.values()):
+                        self._complete_batch(batch, dict.fromkeys(batch.keys, -1))
+                        continue
+                keys = []
+                try:
+                    results = self._prepare_sessions(batch, prefetch, keys)
+                except BaseException as error:
+                    self._complete_batch(batch, error=error)
+                    continue
+                if keys:
+                    reading.append((batch, keys, results))
+                else:
+                    self._complete_batch(batch, results)
+            # A later session start can block while earlier owners cancel.
+            with self.lock:
+                retained = []
+                for batch, keys, results in reading:
+                    if any(batch.refs.values()):
+                        retained.append((batch, keys, results))
+                    else:
+                        self._complete_batch(batch, results)
+                reading = retained
+            if not reading:
+                continue
+            try:
+                copied = [
+                    list(part)
+                    for part in self.prefetch_batch([keys for _, keys, _ in reading])
+                ]
+                if len(copied) != len(reading) or any(
+                    len(part) != len(keys)
+                    for part, (_, keys, _) in zip(copied, reading)
+                ):
+                    raise RuntimeError(
+                        "Mooncake batch prefetch returned invalid result counts."
+                    )
+                for part, (batch, keys, results) in zip(copied, reading):
+                    results.update(self._record_prefetch(batch, keys, part))
+            except Exception:
+                with self.lock:
+                    self.stats["prefetch_errors"] += 1
+                logger.warning(
+                    "Mooncake batch prefetch failed; using normal reads", exc_info=True
+                )
+            finally:
+                for batch, _, results in reading:
+                    self._complete_batch(batch, results)
 
     def _retain(self, keys, prefetch):
         new = tuple(key for key in keys if key not in self.keys)
@@ -260,7 +395,14 @@ class SessionPrefetch:
             batch = _Batch(new)
             for key in new:
                 self.keys[key] = batch
-            batch.future = self.executor.submit(self._prepare, batch, prefetch)
+            if self.prefetch_batch is None:
+                batch.future = self.executor.submit(self._prepare, batch, prefetch)
+            else:
+                batch.future = Future()
+                self.pending.append((batch, prefetch))
+                if self.active_workers < self.worker_limit:
+                    self.active_workers += 1
+                    self.executor.submit(self._drain_batches)
         owners = []
         for key in keys:
             batch = self.keys[key]
@@ -370,7 +512,11 @@ class SessionPrefetch:
             ):
                 return
             try:
-                result = self.store.batch_get_session_end(list(batch.keys))
+                result = (
+                    self.store.batch_get_session_end(list(batch.keys))
+                    if batch.started
+                    else 0
+                )
                 if result not in (0, None):
                     raise RuntimeError(f"Mooncake session end failed: {result}")
             except Exception:

@@ -42,6 +42,254 @@ class Store:
         self.ended.update(keys)
 
 
+class BatchStore(Store):
+    def __init__(self):
+        super().__init__()
+        self.batch_calls = []
+        self.single_calls = []
+        self.batch_entered = threading.Event()
+        self.batch_proceed = threading.Event()
+        self.batch_proceed.set()
+        self.prepare_entered = threading.Event()
+        self.prepare_proceed = threading.Event()
+        self.prepare_proceed.set()
+        self.block_prepare_key = None
+        self.malformed = False
+        self.batch_error = False
+
+    def batch_get_session_start(self, keys):
+        if self.block_prepare_key in keys:
+            self.prepare_entered.set()
+            assert self.prepare_proceed.wait(5)
+        return super().batch_get_session_start(keys)
+
+    def batch_get_session_prefetch(self, keys):
+        self.single_calls.append(list(keys))
+        return super().batch_get_session_prefetch(keys)
+
+    def batch_get_session_prefetch_batch(self, requests):
+        self.batch_calls.append([list(keys) for keys in requests])
+        self.batch_entered.set()
+        assert self.batch_proceed.wait(5)
+        if self.batch_error:
+            raise OSError("batch read unavailable")
+        if self.malformed:
+            return [[0]]
+        return [
+            [-1608 if key == "rejected" else 0 for key in keys] for keys in requests
+        ]
+
+
+def test_batching_is_opt_in_and_old_native_uses_original_worker():
+    for store, enabled in ((BatchStore(), False), (Store(), True)):
+        manager = SessionPrefetch(store, enable_batching=enabled)
+        try:
+            assert manager.submit("request", ["page"])
+            with manager.acquire(["page"]):
+                pass
+            if isinstance(store, BatchStore):
+                assert store.single_calls == [["page"]]
+                assert store.batch_calls == []
+        finally:
+            manager.close()
+
+
+def test_batching_drains_queued_requests_and_retains_shared_sessions():
+    store = BatchStore()
+    store.batch_proceed.clear()
+    manager = SessionPrefetch(store, enable_batching=True, enable_metrics=True)
+    try:
+        assert manager.submit("busy", ["first"])
+        assert store.batch_entered.wait(5)
+        assert manager.submit("a", ["shared", "private-a"])
+        assert manager.submit("b", ["shared", "private-b"])
+        store.batch_proceed.set()
+        with manager.acquire(["shared", "private-a", "private-b"]):
+            manager.claim("a")
+            manager.release("a")
+            assert not store.ended["shared"]
+            manager.release("b")
+        assert store.batch_calls == [
+            [["first"]],
+            [["shared", "private-a"], ["private-b"]],
+        ]
+        assert store.started["shared"] == store.ended["shared"] == 1
+        assert manager.stats["prefetched_keys"] == 4
+        assert "prefetched" in manager.metrics()
+    finally:
+        store.batch_proceed.set()
+        manager.close()
+    assert store.started == store.ended
+
+
+def test_batch_dispatch_rechecks_cancellation_after_later_preparation():
+    store = BatchStore()
+    store.batch_proceed.clear()
+    store.prepare_proceed.clear()
+    store.block_prepare_key = "later"
+    manager = SessionPrefetch(store, enable_batching=True)
+    try:
+        manager.submit("busy", ["first"])
+        assert store.batch_entered.wait(5)
+        manager.submit("cancel", ["cancelled"])
+        manager.submit("later", ["later"])
+        store.batch_proceed.set()
+        assert store.prepare_entered.wait(5)
+        manager.release("cancel")
+        store.prepare_proceed.set()
+        with manager.acquire(["later"]):
+            pass
+        assert store.batch_calls == [[["first"]], [["later"]]]
+        assert store.ended["cancelled"] == 1
+    finally:
+        store.prepare_proceed.set()
+        store.batch_proceed.set()
+        manager.close()
+
+
+def test_cancelled_queued_batch_is_not_started():
+    store = BatchStore()
+    store.batch_proceed.clear()
+    manager = SessionPrefetch(store, enable_batching=True)
+    try:
+        manager.submit("busy", ["first"])
+        assert store.batch_entered.wait(5)
+        manager.submit("cancel", ["cancelled"])
+        manager.release("cancel")
+        store.batch_proceed.set()
+        manager.reset()
+        assert store.batch_calls == [[["first"]]]
+        assert not store.started["cancelled"]
+        assert not store.ended["cancelled"]
+        assert not manager.keys
+    finally:
+        store.batch_proceed.set()
+        manager.close()
+
+
+@pytest.mark.parametrize("failure", ["malformed", "batch_error", "admission"])
+def test_batch_prefetch_failure_keeps_normal_session_acquisition(failure):
+    store = BatchStore()
+    store.malformed = failure == "malformed"
+    store.batch_error = failure == "batch_error"
+    keys = ["rejected", "other"]
+    manager = SessionPrefetch(store, enable_batching=True, enable_metrics=True)
+    try:
+        manager.submit("request", keys)
+        with manager.acquire(keys):
+            assert not store.ended
+        assert manager.requests["request"].owners[0][1].future.done()
+        manager.claim("request")
+        assert manager.requests["request"].result == "failed"
+    finally:
+        manager.close()
+    assert store.started == store.ended
+
+
+def test_batching_preserves_worker_concurrency_and_plain_loads():
+    store = BatchStore()
+    store.batch_proceed.clear()
+    manager = SessionPrefetch(store, workers=2, enable_batching=True)
+    try:
+        manager.submit("a", ["first"])
+        assert store.batch_entered.wait(5)
+        store.batch_entered.clear()
+        manager.submit("b", ["second"])
+        assert store.batch_entered.wait(5)
+        assert len(store.batch_calls) == 2
+        store.batch_proceed.set()
+        with manager.acquire(["load-only"]):
+            assert store.started["load-only"] == 1
+        assert all(
+            "load-only" not in keys for batch in store.batch_calls for keys in batch
+        )
+    finally:
+        store.batch_proceed.set()
+        manager.close()
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("restart_failure", [False, True])
+def test_expired_prefetch_reopens_only_retired_sessions_before_load(
+    batched, restart_failure
+):
+    class RetiringStore(Store):
+        def __init__(self):
+            super().__init__()
+            self.live = set()
+
+        def batch_get_session_start(self, keys):
+            self.started.update(keys)
+            results = []
+            for key in keys:
+                if restart_failure and key == "expired" and self.started[key] > 1:
+                    results.append(-1)
+                else:
+                    self.live.add(key)
+                    results.append(0)
+            return results
+
+        def batch_get_session_prefetch(self, keys):
+            self.live.remove("expired")
+            return [-70705 if key == "expired" else 0 for key in keys]
+
+        def batch_get_session_prefetch_batch(self, requests):
+            return [self.batch_get_session_prefetch(keys) for keys in requests]
+
+        def batch_get_session_refresh(self, keys):
+            return [0 if key in self.live else -1 for key in keys]
+
+        def batch_get_session_end(self, keys):
+            self.live.difference_update(keys)
+            return super().batch_get_session_end(keys)
+
+    store = RetiringStore()
+    manager = SessionPrefetch(store, enable_batching=batched, enable_metrics=True)
+    try:
+        manager.submit("waiting", ["expired", "retained"])
+        if restart_failure:
+            with pytest.raises(RuntimeError, match="session start failed"):
+                with manager.acquire(["expired", "retained"]):
+                    pytest.fail(
+                        "A failed replacement must not publish a successful load"
+                    )
+        else:
+            with manager.acquire(["expired", "retained"]):
+                manager.release("waiting")
+                assert store.live == {"expired", "retained"}
+                assert not store.ended
+        assert store.started == Counter(expired=2, retained=1)
+    finally:
+        manager.close()
+    assert store.ended == Counter(expired=1, retained=1)
+    assert not store.live
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("result", [-1607, -1608])
+def test_prefetch_reports_io_timeout_but_not_admission(batched, result):
+    class TimeoutStore(Store):
+        def batch_get_session_prefetch(self, keys):
+            return [result] * len(keys)
+
+        def batch_get_session_prefetch_batch(self, requests):
+            return [self.batch_get_session_prefetch(keys) for keys in requests]
+
+    reports = []
+    manager = SessionPrefetch(
+        TimeoutStore(),
+        enable_batching=batched,
+        report_operation_timeout=lambda *args: reports.append(args),
+    )
+    try:
+        manager.submit("waiting", ["one", "two"])
+        with manager.acquire(["one", "two"]):
+            pass
+        assert reports == ([("read", -1607)] if result == -1607 else [])
+    finally:
+        manager.close()
+
+
 def test_shared_key_survives_one_waiter_cancel_and_active_load():
     store = Store()
     manager = SessionPrefetch(store)
