@@ -2618,6 +2618,8 @@ class Scheduler(
         future = self._forward_launch_executor.submit(
             contextvars.copy_context().run, launch
         )
+        # Share callback notifications so completion also wakes an idle receiver.
+        future.add_done_callback(lambda _: callbacks.put(None))
 
         def eligible(req):
             return (
@@ -2641,18 +2643,22 @@ class Scheduler(
                 and BeamCoordinator.request_beam_width(req) == 1
             )
 
+        wait_for_callback = False
         while True:
             try:
-                callback = callbacks.get_nowait()
+                callback = callbacks.get(
+                    timeout=0.01 if wait_for_callback and not future.done() else 0
+                )
             except Empty:
                 pass
             else:
-                try:
-                    with self.device_module.StreamContext(self.forward_stream):
-                        callback.set_result(kwargs["grammar_barrier"]())
-                except BaseException as error:
-                    callback.set_exception(error)
-                    raise
+                if callback is not None:
+                    try:
+                        with self.device_module.StreamContext(self.forward_stream):
+                            callback.set_result(kwargs["grammar_barrier"]())
+                    except BaseException as error:
+                        callback.set_exception(error)
+                        raise
             if future.done() and future.exception() is not None:
                 future.result()
             # Even a rank whose forward finished must join all receive broadcasts.
@@ -2682,8 +2688,7 @@ class Scheduler(
                     else:
                         # Control and unsupported requests replay at the next boundary.
                         self._deferred_input_requests.append(req)
-            if not recv_reqs:
-                time.sleep(0.01)
+            wait_for_callback = not recv_reqs
 
         result = future.result()
         if not self.enable_overlap:

@@ -2,9 +2,10 @@
 
 import contextvars
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
+from queue import SimpleQueue
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -183,6 +184,72 @@ def test_disabled_path_stays_on_scheduler_thread(monkeypatch):
         forward_batch_generation=lambda batch: threading.get_ident()
     )
     assert s._forward_with_waiting_queue_ingress(None) == threading.get_ident()
+
+
+@pytest.mark.parametrize("grammar", [False, True])
+def test_empty_receive_is_notified_by_completion_and_grammar(monkeypatch, grammar):
+    """Forward completion or a grammar callback must wake idle reception."""
+    s = scheduler(monkeypatch)
+    waiting = threading.Event()
+    notifications = []
+
+    class ObservedQueue(SimpleQueue):
+        def get(self, block=True, timeout=None):
+            if timeout:
+                waiting.set()
+                # Require a notification; do not accept a polling timeout.
+                notification = super().get(timeout=2)
+                notifications.append(notification)
+                return notification
+            return super().get(block=block, timeout=timeout)
+
+    monkeypatch.setattr(module, "SimpleQueue", ObservedQueue)
+
+    def forward(batch, **kwargs):
+        assert waiting.wait(2), "empty receive did not enter a notified wait"
+        if grammar:
+            assert kwargs["grammar_barrier"]() == "grammar-ready"
+        return "done"
+
+    s.request_receiver = SimpleNamespace(recv_requests=lambda: [])
+    s.model_worker = SimpleNamespace(forward_batch_generation=forward)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        s._forward_launch_executor = executor
+        kwargs = {"grammar_barrier": lambda: "grammar-ready"} if grammar else {}
+        assert s._forward_with_waiting_queue_ingress(None, **kwargs) == "done"
+    assert notifications
+    if grammar:
+        assert any(isinstance(value, Future) for value in notifications)
+    else:
+        assert notifications == [None]
+
+
+def test_finished_rank_does_not_wait_while_peer_is_active(monkeypatch):
+    """A finished rank must join peers without another idle polling delay."""
+    s = scheduler(monkeypatch)
+    completed = Future()
+    completed.set_result("done")
+    s._forward_launch_executor = SimpleNamespace(submit=lambda *args: completed)
+    s.request_receiver = SimpleNamespace(recv_requests=lambda: [])
+    polls = 0
+
+    def reduce(active, **kwargs):
+        nonlocal polls
+        polls += 1
+        active.fill_(int(polls == 1))
+
+    class NonblockingQueue(SimpleQueue):
+        def get(self, block=True, timeout=None):
+            assert timeout == 0, "a finished rank must not delay its active peers"
+            return super().get(block=block, timeout=timeout)
+
+    monkeypatch.setattr(module, "SimpleQueue", NonblockingQueue)
+    monkeypatch.setattr(module.torch.distributed, "all_reduce", reduce)
+    monkeypatch.setattr(
+        module.time, "sleep", Mock(side_effect=AssertionError("unexpected fixed sleep"))
+    )
+    assert s._forward_with_waiting_queue_ingress(None) == "done"
+    assert polls == 2
 
 
 @pytest.mark.parametrize("failure", [False, True])
