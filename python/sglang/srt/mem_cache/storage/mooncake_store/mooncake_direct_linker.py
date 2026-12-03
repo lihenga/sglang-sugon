@@ -233,6 +233,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.sessions = SessionPrefetch(
                 self.storage.store,
                 enable_batching=envs.SGLANG_MOONCAKE_ENABLE_PREFETCH_BATCHING.get(),
+                report_operation_timeout=getattr(
+                    self.storage, "_report_dfs_operation_timeout", None
+                ),
                 enable_metrics=reporter is not None,
                 refresh_age_s=session_refresh_age_from_env(
                     group_semantics=getattr(

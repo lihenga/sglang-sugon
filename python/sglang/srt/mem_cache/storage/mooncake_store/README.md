@@ -15,9 +15,13 @@ Session ownership remains shared across waiting and loading users. Requests
 cancelled during a later request's preparation are checked again before native
 dispatch. An in-flight batch retains its sessions until native I/O completes;
 per-request admission failures and malformed/failed speculative reads leave the
-normal load path available. Long preparation can still exhaust a session's
-lease before prefetch dispatch, so session TTL and queue latency must be checked
-when validating a deployment. This option does not enable forward ingress.
+normal load path available. If native prefetch retires an expired session,
+SGLang reopens only that session before allowing demand loads to use it; live
+sessions and prefetched buffers remain intact. A failed reopen fails the load.
+Prefetch I/O timeouts (`-1607`) also feed DFS health; admission backpressure
+(`-1608`) does not. Long preparation can still waste speculative I/O opportunities,
+so session TTL and queue latency need deployment validation. This option does
+not enable forward ingress.
 
 Related documentation:
 * [Quick Start: SGLang HiCache with Mooncake Backend](https://kvcache-ai.github.io/Mooncake/getting_started/examples/sglang-integration/hicache-quick-start.html)

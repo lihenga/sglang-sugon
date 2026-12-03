@@ -14,6 +14,9 @@ from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
+DFS_BATCH_GET_TIMEOUT = -1607
+SESSION_PREFETCH_LEASE_EXPIRED = -70705
+
 
 def session_refresh_age_from_env(*, group_semantics=False):
     """Read the opt-in age bound and the deployment-declared Master lease TTL."""
@@ -123,6 +126,7 @@ class SessionPrefetch:
         refresh_age_s=0.0,
         enable_metrics=False,
         enable_batching=False,
+        report_operation_timeout=None,
     ):
         if workers < 1 or max_requests < 1:
             raise ValueError("Mooncake prefetch limits must be positive.")
@@ -147,6 +151,7 @@ class SessionPrefetch:
         self.requests = {}
         self.closed = False
         self.stats = Counter()
+        self.report_operation_timeout = report_operation_timeout
         batch_api = getattr(store, "batch_get_session_prefetch_batch", None)
         self.prefetch_batch = (
             batch_api if enable_batching and callable(batch_api) else None
@@ -204,6 +209,7 @@ class SessionPrefetch:
             sources = ["unknown"] * len(keys)
         if len(results) != len(keys):
             raise RuntimeError("Mooncake session start returned an invalid count.")
+        session_results = dict(zip(keys, results))
         if self.refresh_age_s:
             with self.lock:
                 batch.lease_bases.update(
@@ -241,8 +247,10 @@ class SessionPrefetch:
                 deferred_keys.extend(good)
             else:
                 try:
-                    self._record_prefetch(
-                        batch, good, self.store.batch_get_session_prefetch(good)
+                    session_results.update(
+                        self._record_prefetch(
+                            batch, good, self.store.batch_get_session_prefetch(good)
+                        )
                     )
                 except Exception:
                     with self.lock:
@@ -258,12 +266,22 @@ class SessionPrefetch:
                 len(good),
                 (time.perf_counter() - trace_start) * 1000,
             )
-        return dict(zip(keys, results))
+        return session_results
 
     def _record_prefetch(self, batch, keys, results):
         results = list(results)
         if len(results) != len(keys):
             raise RuntimeError("Mooncake prefetch returned an invalid result count.")
+        if (
+            DFS_BATCH_GET_TIMEOUT in results
+            and self.report_operation_timeout is not None
+        ):
+            try:
+                self.report_operation_timeout("read", DFS_BATCH_GET_TIMEOUT)
+            except Exception:
+                logger.warning(
+                    "Mooncake prefetch timeout reporting failed", exc_info=True
+                )
         with self.lock:
             if self.metric_registry is not None:
                 batch.results.update(
@@ -273,6 +291,30 @@ class SessionPrefetch:
             success = sum(result == 0 for result in results)
             self.stats["prefetched_keys"] += success
             self.stats["prefetch_failed_keys"] += len(keys) - success
+        retired = [
+            key
+            for key, result in zip(keys, results)
+            if result == SESSION_PREFETCH_LEASE_EXPIRED
+        ]
+        if not retired:
+            return {}
+        # Native prefetch erased these sessions. No owner can read them until
+        # this batch's future completes; restore only the retired keys.
+        with self.lock:
+            for key in retired:
+                batch.lease_bases.pop(key, None)
+        try:
+            restarted = list(self.store.batch_get_session_start(retired))
+            if len(restarted) != len(retired):
+                raise RuntimeError(
+                    "Mooncake session restart returned an invalid count."
+                )
+        except Exception:
+            logger.warning(
+                "Mooncake expired prefetch session restart failed", exc_info=True
+            )
+            return dict.fromkeys(retired, SESSION_PREFETCH_LEASE_EXPIRED)
+        return dict(zip(retired, restarted))
 
     def _complete_batch(self, batch, results=None, error=None):
         with self.lock:
@@ -335,8 +377,8 @@ class SessionPrefetch:
                     raise RuntimeError(
                         "Mooncake batch prefetch returned invalid result counts."
                     )
-                for part, (batch, keys, _) in zip(copied, reading):
-                    self._record_prefetch(batch, keys, part)
+                for part, (batch, keys, results) in zip(copied, reading):
+                    results.update(self._record_prefetch(batch, keys, part))
             except Exception:
                 with self.lock:
                     self.stats["prefetch_errors"] += 1
