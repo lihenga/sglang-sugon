@@ -1800,6 +1800,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     query_keys.append(f"{key}_{self.mha_suffix}_v")
                 key_multiplier = 2
 
+        if len(query_keys) > _BATCH_EXIST_MAX_KEYS:
+            pages = self._prefix_component_exists(query_keys, key_multiplier, len(keys))
+            return next((i for i, exists in enumerate(pages) if not exists), len(pages))
+
         exist_result = self._batch_exist(query_keys)
         for i in range(len(query_keys)):
             if exist_result[i] != 1:

@@ -319,6 +319,39 @@ class TestMooncakeGroupSemantics(CustomTestCase):
         self.assertEqual(len(native.batch_exist_calls), 1)
         self.assertEqual(len(native.batch_exist_calls[0]), 1)
 
+    def test_large_physical_kv_cold_prefix_stops_after_first_page(self):
+        for mla in (False, True):
+            with self.subTest(mla=mla):
+                store, native = _make_store(is_mla_model=mla)
+                store.register_mem_pool_host(
+                    FakeHostKVCache(objects_per_page=1 if mla else 2)
+                )
+                keys = [f"page{i}" for i in range(5000)]
+                result = store.batch_exists_v2(keys)
+                self.assertEqual(result.kv_hit_pages, 0)
+                self.assertEqual(
+                    [len(c) for c in native.batch_exist_calls], [1 if mla else 2]
+                )
+
+    def test_large_physical_kv_prefix_requires_both_k_and_v(self):
+        store, native = _make_store()
+        native.existing_keys.update(
+            f"page{i}_{store.mha_suffix}_{part}"
+            for i in range(5000)
+            for part in ("k", "v")
+        )
+        native.existing_keys.remove(f"page2_{store.mha_suffix}_v")
+        self.assertEqual(store.batch_exists([f"page{i}" for i in range(5000)]), 2)
+        self.assertEqual([len(c) for c in native.batch_exist_calls], [2, 4096])
+
+    def test_large_physical_kv_fully_warm_prefix_retains_all_pages(self):
+        store, native = _make_store(is_mla_model=True)
+        native.existing_keys.update(
+            f"page{i}_{store.mla_suffix}_k" for i in range(5000)
+        )
+        self.assertEqual(store.batch_exists([f"page{i}" for i in range(5000)]), 5000)
+        self.assertEqual([len(c) for c in native.batch_exist_calls], [1, 4096, 903])
+
     def test_large_trailing_window_is_queried_after_a_cold_prefix(self):
         store, native = _make_store()
         store.register_mem_pool_host(FakeHostKVCache(objects_per_page=2))
