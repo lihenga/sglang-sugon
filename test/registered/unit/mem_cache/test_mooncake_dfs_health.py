@@ -118,6 +118,46 @@ class MooncakeDfsHealthManagerTest(unittest.TestCase):
         self.assertEqual(snapshot.write_state, UNAVAILABLE)
         self.assertEqual(store.policies[-1], (False, False))
 
+    def test_read_only_write_probe_preserves_reads_and_recovers(self):
+        """EROFS must disable writes immediately without suppressing healthy reads."""
+        for error in (-1609, 30, -30):
+            with self.subTest(error=error):
+                store, manager = self._manager([0] * 6, [0, 0, error, 0, 0, error])
+                self.addCleanup(manager.close)
+                manager.probe_once()
+                manager.probe_once()
+                snapshot = manager.probe_once()
+                self.assertEqual(snapshot.write_state, UNAVAILABLE)
+                self.assertEqual(snapshot.write_error, error)
+                self.assertEqual(manager.local_policy(), (True, False))
+                self.assertEqual(store.policies[-1], (True, False))
+                manager.probe_once()
+                self.assertEqual(store.policies[-1], (True, False))
+                manager.probe_once()
+                self.assertEqual(store.policies[-1], (True, True))
+                manager.probe_once()
+                generation = manager.snapshot().generation
+                manager.report_operation_timeout("write", -1606)
+                self._wait_for_policy(manager, (False, False))
+                self.assertGreater(manager.snapshot().generation, generation)
+
+    def test_read_only_requires_healthy_reads_and_yields_to_other_write_errors(self):
+        """EROFS cannot mask read failures or a later non-EROFS write failure."""
+        store, manager = self._manager(
+            [-1, -1, 0, 0, 0], [-1609, -1609, -1609, -1609, -1]
+        )
+        self.addCleanup(manager.close)
+        manager.probe_once()
+        manager.probe_once()
+        self.assertEqual(store.policies[-1], (False, False))
+        manager.probe_once()
+        manager.probe_once()
+        self.assertEqual(store.policies[-1], (True, False))
+        generation = manager.snapshot().generation
+        manager.probe_once()
+        self.assertEqual(store.policies[-1], (False, False))
+        self.assertGreater(manager.snapshot().generation, generation)
+
     def test_read_and_write_recover_independently(self):
         store, manager = self._manager(
             [-1, -1, 0, 0, 0, 0],

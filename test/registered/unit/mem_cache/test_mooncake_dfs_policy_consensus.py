@@ -59,7 +59,7 @@ class TestMooncakeDfsPolicyConsensus(CustomTestCase):
         sync = DfsHealthPolicySync(reduce)
         self.assertEqual(sync.poll(owner, torch.tensor([3])).tolist(), [1])
         self.assertEqual(reductions, [[1, -1], [3, 1, 1]])
-        self.assertEqual(applied[-1], (False, False))
+        self.assertEqual(applied[-1], (True, False))
         reductions.clear()
         unhealthy = False
         self.assertEqual(sync.poll(owner, torch.tensor([2])).tolist(), [1])
@@ -100,7 +100,7 @@ class TestMooncakeDfsPolicyConsensus(CustomTestCase):
         cache.check_hicache_events()
         self.assertEqual(reductions, [[1, -1], [3, 1, 1], [3, 1, 1]])
         self.assertEqual(taken, [1, 1])
-        self.assertEqual(applied, [(False, False), (False, False)])
+        self.assertEqual(applied, [(True, False), (True, False)])
         self.assertEqual(committed, [])
 
     def test_linker_pp_counts_do_not_reduce_across_stages(self):
@@ -148,7 +148,7 @@ class TestMooncakeDfsPolicyConsensus(CustomTestCase):
         return manager
 
     def test_decode_offload_observes_every_group_and_recovers(self):
-        """One unhealthy TP/CP/PP peer must disable DFS on an otherwise healthy rank."""
+        """A read-only TP/CP/PP peer must disable writes while preserving reads."""
         for failed_group in ("tp", "cp", "pp"):
             with self.subTest(failed_group=failed_group):
                 owner, applied = self._owner()
@@ -169,7 +169,7 @@ class TestMooncakeDfsPolicyConsensus(CustomTestCase):
                     patch.object(torch.distributed, "all_reduce", side_effect=reduce),
                 ):
                     manager.check_offload_progress()
-                    self.assertEqual(applied[-1], (False, False))
+                    self.assertEqual(applied[-1], (True, False))
                     unhealthy = False
                     manager.check_offload_progress()
                     self.assertEqual(applied[-1], (True, True))
@@ -252,7 +252,7 @@ def _fused_policy_rank(rank, rendezvous):
                 policy[:] = [True, True]
             count = sync.poll(owner, torch.tensor([step + rank + 1]))
             assert count.tolist() == [step + 1]
-            assert applied[-1] == ((True, True) if step == 2 else (False, False))
+            assert applied[-1] == ((True, True) if step == 2 else (True, False))
         assert reductions == [2, 3, 3, 3]
         mismatch = owner if rank == 0 else object()
         sync = DfsHealthPolicySync(reduce)

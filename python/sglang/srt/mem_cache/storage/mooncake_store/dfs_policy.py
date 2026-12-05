@@ -37,5 +37,5 @@ class DfsHealthPolicySync:
             effective = torch.cat((control, effective))
         self._reduce(effective)
         read, write = map(bool, effective[-2:].tolist())
-        apply_policy(read and write, write)
+        apply_policy(read, write)
         return effective[:-2] if control is not None else None
