@@ -1,3 +1,4 @@
+import errno
 import logging
 import os
 import threading
@@ -11,6 +12,9 @@ logger = logging.getLogger(__name__)
 UNKNOWN = "unknown"
 AVAILABLE = "available"
 UNAVAILABLE = "unavailable"
+
+# Mooncake ErrorCode::DFS_READ_ONLY, plus raw POSIX errno from native clients.
+_READ_ONLY_ERRORS = {-1609, errno.EROFS, -errno.EROFS}
 
 
 _HEALTH_CONFIG_SOURCES = {
@@ -123,6 +127,7 @@ class MooncakeDfsHealthManager:
         self._write_successes = 0
         self._read_error = 0
         self._write_error = 0
+        self._write_read_only = False
         self._effective_policy = (False, False)
         self._desired_policy = self._effective_policy
         self._timeout_policy = (True, True)
@@ -211,15 +216,18 @@ class MooncakeDfsHealthManager:
             )
 
     def local_policy(self) -> tuple[bool, bool]:
-        """Return this rank's fail-closed candidate; DFS reads require writes."""
+        """Return this rank's candidate, allowing reads on a read-only DFS."""
         with self._lock:
             if self._stop.is_set():
                 return False, False
-            allow_write = self._write_state == AVAILABLE
-            return (
-                self._read_state == AVAILABLE and allow_write,
-                allow_write,
-            )
+            return self._local_policy_unlocked()
+
+    def _local_policy_unlocked(self) -> tuple[bool, bool]:
+        allow_write = self._write_state == AVAILABLE
+        return (
+            self._read_state == AVAILABLE and (allow_write or self._write_read_only),
+            allow_write,
+        )
 
     def apply_effective_policy(self, allow_read: bool, allow_write: bool) -> bool:
         """Publish a coordinated policy; True means its native update is confirmed.
@@ -229,7 +237,7 @@ class MooncakeDfsHealthManager:
         publish a policy in this mode.
         """
         allow_write = bool(allow_write)
-        policy = (bool(allow_read) and allow_write, allow_write)
+        policy = (bool(allow_read), allow_write)
         with self._policy_condition:
             if self._stop.is_set():
                 return False
@@ -329,6 +337,7 @@ class MooncakeDfsHealthManager:
                 return self.snapshot_unlocked()
             old_read = self._read_state
             old_write = self._write_state
+            old_read_only = self._write_read_only
             self._read_state, self._read_successes, self._read_failures = (
                 self._next_state(
                     self._read_state,
@@ -345,13 +354,23 @@ class MooncakeDfsHealthManager:
                     self._write_failures,
                 )
             )
+            if write_error in _READ_ONLY_ERRORS:
+                # EROFS is definitive: stop writes without waiting for hysteresis.
+                self._write_state = UNAVAILABLE
+                self._write_failures = max(
+                    self._write_failures, self._failure_threshold
+                )
+                self._write_read_only = True
+            elif write_error != 0 or self._write_state == AVAILABLE:
+                self._write_read_only = False
             self._read_error = read_error
             self._write_error = write_error
             read_changed = old_read != self._read_state
-            write_changed = old_write != self._write_state
+            write_changed = (
+                old_write != self._write_state or old_read_only != self._write_read_only
+            )
             self._generation += int(read_changed) + int(write_changed)
-            allow_write = self._write_state == AVAILABLE
-            allow_read = self._read_state == AVAILABLE and allow_write
+            allow_read, allow_write = self._local_policy_unlocked()
             snapshot = self.snapshot_unlocked()
             with self._policy_condition:
                 self._timeout_policy = (allow_read, allow_write)
@@ -392,7 +411,8 @@ class MooncakeDfsHealthManager:
                 self._read_failures = max(self._read_failures, self._failure_threshold)
                 self._read_error = int(error)
             else:
-                changed = self._write_state != UNAVAILABLE
+                changed = self._write_state != UNAVAILABLE or self._write_read_only
+                self._write_read_only = False
                 self._write_state = UNAVAILABLE
                 self._write_successes = 0
                 self._write_failures = max(
@@ -401,8 +421,7 @@ class MooncakeDfsHealthManager:
                 self._write_error = int(error)
             self._generation += int(changed)
             self._data_timeout_generation += 1
-            allow_write = self._write_state == AVAILABLE
-            allow_read = self._read_state == AVAILABLE and allow_write
+            allow_read, allow_write = self._local_policy_unlocked()
             # Keep native policy calls serialized on the existing worker. A
             # timeout may only restrict confirmed AND pending policy, so a local
             # report never reopens a capability disabled by rank consensus.
